@@ -18,9 +18,9 @@ import { basename, resolve } from "node:path";
 import { readFile, stat } from "node:fs/promises";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, InputEvent, InputEventResult } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, getNativeClipboard, matchesKey } from "@earendil-works/pi-tui";
+import { getCapabilities, getKeybindings, getNativeClipboard, isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import { applyAttachments, attachmentSummary, describeImage, placeholderToken, stripPlaceholders, unreferencedImages, type ImageContent, type PendingImage } from "./lib/attachments.ts";
-import { AttachmentBar, attachmentWidgetLines } from "./lib/attachment-bar.ts";
+import { AttachmentBar, attachmentWidgetLines, SentImages, type SentImage } from "./lib/attachment-bar.ts";
 import { readClipboardImage, readClipboardText } from "./lib/clipboard.ts";
 import { configPatch, DEFAULT_CONFIG, parseConfig, type ImagePasteConfig } from "./lib/config.ts";
 import { detectImageMimeType, imageDimensions, isSupportedImageMimeType } from "./lib/images.ts";
@@ -30,6 +30,7 @@ import { globalSettingsPath, readSettings, writeSettings } from "./lib/settings.
 
 const WIDGET_KEY = "inline-image-paste";
 const PASTE_KEYBINDING = "app.clipboard.pasteImage";
+const ENTRY_TYPE = "inline-image-paste";
 
 /** Matches a raw key sequence against a key id, tolerating unknown ids. */
 const keyMatches = (data: string, key: string): boolean => {
@@ -214,6 +215,10 @@ export default function inlineImagePaste(pi: ExtensionAPI) {
 	function handleTerminalInput(data: string): { consume?: boolean } | undefined {
 		if (!ctx || ctx.mode !== "tui") return undefined;
 
+		// Kitty-protocol terminals report key releases too, and a release matches
+		// the chord. pi drops them before its editor, but listeners see them first.
+		if (isKeyRelease(data)) return undefined;
+
 		// Take the paste keybinding over so an image never becomes a file path.
 		if (isPasteChord(data, pasteChordKeys(), keyMatches)) {
 			void attachFromClipboard();
@@ -274,6 +279,23 @@ export default function inlineImagePaste(pi: ExtensionAPI) {
 		pending = [];
 		nextIndex = 1;
 		ctx = undefined;
+	});
+
+	// pi draws only the text of a user message, so a sent image would vanish from
+	// the transcript. Leave a TUI-only entry (never sent to the model) that draws it.
+	pi.registerEntryRenderer<{ images: SentImage[] }>(ENTRY_TYPE, (entry, _options, theme) => {
+		// Without a graphics protocol the message's own text note is all there is.
+		if (!getCapabilities().images || !entry.data?.images?.length) return undefined;
+		return new SentImages(entry.data.images, theme);
+	});
+
+	pi.on("message_end", (event) => {
+		const message = event.message as { role?: string; content?: unknown };
+		if (message.role !== "user" || !Array.isArray(message.content)) return;
+		const images: SentImage[] = message.content
+			.filter((block): block is { type: "image"; data: string; mimeType: string } => block?.type === "image" && typeof block.data === "string")
+			.map((block) => ({ data: block.data, mimeType: block.mimeType }));
+		if (images.length > 0) pi.appendEntry(ENTRY_TYPE, { images });
 	});
 
 	pi.on("input", (event: InputEvent): InputEventResult | undefined => {

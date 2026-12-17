@@ -1,9 +1,15 @@
 /**
  * Composer preview for pending images: a strip of thumbnails with a caption.
  *
- * Where the terminal speaks a graphics protocol, each slot is a real thumbnail
- * drawn by pi-tui's `Image`; everywhere else it is a compact `#1 1440x900 PNG`
- * label, so the widget is useful in any terminal.
+ * Where the terminal speaks a graphics protocol, each thumbnail is a real image
+ * drawn by pi-tui's `Image`, stacked vertically; everywhere else the strip is a
+ * row of compact `#1 1440x900 PNG` labels, so the widget is useful in any
+ * terminal.
+ *
+ * Thumbnails are not placed side by side: pi-tui's `HStack` composes children
+ * by slicing their lines to a width, which cuts an image line's base64 payload
+ * and leaves a blank gap. A vertical stack passes image lines through whole,
+ * as pi's own transcript does.
  */
 
 import { HStack, Image, Text, getCapabilities, getImageDimensions, truncateToWidth, visibleWidth, type Component, type StackChild } from "@earendil-works/pi-tui";
@@ -33,12 +39,24 @@ class Thumbnail implements Component {
 
 	render(width: number): string[] {
 		const capped = Math.max(8, Math.min(width, this.maxWidth));
-		return this.image.render(capped).map((line) => truncateToWidth(line, capped));
+		return this.image.render(capped).map((line) => clipLine(line, capped));
 	}
 
 	invalidate(): void {
 		this.image.invalidate();
 	}
+}
+
+/**
+ * Clip a line to `width` cells, except an image line: its escape sequence
+ * carries the whole base64 image, which counts as visible text, so clipping it
+ * cuts the payload and the terminal draws nothing. pi-tui sizes image lines
+ * itself, so they pass through whole.
+ */
+function clipLine(line: string, width: number): string {
+	// Not pi-tui's isImageLine: older pi-tui releases do not export it.
+	const isImage = line.includes("\x1b]1337;File=") || line.includes("\x1b_G");
+	return isImage ? line : truncateToWidth(line, width);
 }
 
 /** A `Text` child whose layout width is pinned, so padding cannot take over. */
@@ -86,7 +104,16 @@ export class AttachmentBar implements Component {
 
 		const shown = this.images.slice(0, this.maxThumbnails);
 		const hidden = this.images.length - shown.length;
-		const children: StackChild[] = shown.map((image) => this.thumbnail(image));
+		if (getCapabilities().images) {
+			const thumbnails = shown.flatMap((image) => this.thumbnail(image).render(Math.max(1, width)));
+			// The counter leads so a narrow terminal clips the summary, not the counter.
+			const more = hidden > 0 ? `+${hidden} more · ` : "";
+			const caption = truncateToWidth(` ${this.theme.fg("dim", more + attachmentSummary(this.images))}`, width);
+			this.built = [...thumbnails, caption];
+			this.builtKey = key;
+			return this.built;
+		}
+		const children: StackChild[] = shown.map((image) => this.labelSlot(image));
 		if (hidden > 0) {
 			children.push(fixedWidth(this.theme.fg("muted", `+${hidden} more`), `+${hidden} more`.length));
 		}
@@ -102,17 +129,16 @@ export class AttachmentBar implements Component {
 		return this.built;
 	}
 
-	/**
-	 * One slot in the strip: a real thumbnail where the terminal can draw one,
-	 * a compact label where it cannot.
-	 */
-	private thumbnail(image: PendingImage): StackChild {
+	/** A text label slot for terminals without a graphics protocol. */
+	private labelSlot(image: PendingImage): StackChild {
 		const label = this.label(image);
-		if (!getCapabilities().images) {
-			// pi-tui's Text pads to whatever width it is handed, which would let a
-			// label swallow the whole strip, so its size is pinned here.
-			return fixedWidth(this.theme.fg("muted", label), visibleWidth(label));
-		}
+		// pi-tui's Text pads to whatever width it is handed, which would let a
+		// label swallow the whole strip, so its size is pinned here.
+		return fixedWidth(this.theme.fg("muted", label), visibleWidth(label));
+	}
+
+	/** A real thumbnail, drawn with the terminal's graphics protocol. */
+	private thumbnail(image: PendingImage): Thumbnail {
 		const base64 = toBase64(image.bytes);
 		const dimensions = getImageDimensions(base64, image.mimeType) ?? undefined;
 		const component = new Image(
@@ -156,4 +182,41 @@ export function attachmentWidgetLines(images: readonly PendingImage[], theme: Th
 	);
 	if (hidden > 0) lines.push(theme.fg("dim", `  … and ${hidden} more`));
 	return [theme.fg("muted", attachmentSummary(images)), ...lines];
+}
+
+/** An image as stored in a transcript entry. */
+export interface SentImage {
+	data: string;
+	mimeType: string;
+}
+
+/**
+ * Thumbnails of the images in a sent message, for the transcript. pi draws only
+ * the text of a user message, so these are shown as a separate TUI-only entry.
+ */
+export class SentImages implements Component {
+	private readonly thumbnails: Thumbnail[];
+
+	constructor(images: readonly SentImage[], theme: Theme) {
+		this.thumbnails = images.map(
+			(image, index) =>
+				new Thumbnail(
+					new Image(
+						image.data,
+						image.mimeType,
+						{ fallbackColor: (text) => theme.fg("muted", text) },
+						{ maxWidthCells: THUMB_WIDTH, maxHeightCells: THUMB_HEIGHT, filename: `image ${index + 1}` },
+					),
+					THUMB_WIDTH,
+				),
+		);
+	}
+
+	render(width: number): string[] {
+		return this.thumbnails.flatMap((thumbnail) => thumbnail.render(Math.max(1, width)));
+	}
+
+	invalidate(): void {
+		for (const thumbnail of this.thumbnails) thumbnail.invalidate();
+	}
 }
