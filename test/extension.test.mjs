@@ -4,6 +4,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
 import inlineImagePaste from "../index.ts";
 import { AttachmentBar, attachmentWidgetLines } from "../lib/attachment-bar.ts";
 import { placeholderToken } from "../lib/attachments.ts";
@@ -23,7 +24,7 @@ process.env.PI_CODING_AGENT_DIR = scratchAgentDir;
 function fakeRuntime() {
 	const events = new Map();
 	const commands = new Map();
-	const calls = { terminalHandlers: [], widgets: new Map(), editorText: "", pasted: [], notifications: [] };
+	const calls = { terminalHandlers: [], widgets: new Map(), editorText: "", pasted: [], notifications: [], entries: [], renderers: new Map() };
 
 	const pi = {
 		on(name, handler) {
@@ -34,6 +35,12 @@ function fakeRuntime() {
 		},
 		registerCommand(name, options) {
 			commands.set(name, options);
+		},
+		registerEntryRenderer(customType, renderer) {
+			calls.renderers.set(customType, renderer);
+		},
+		appendEntry(customType, data) {
+			calls.entries.push({ customType, data });
 		},
 	};
 
@@ -116,6 +123,19 @@ test("non-TUI modes ignore terminal input entirely", async () => {
 	assert.ok(handler);
 	assert.equal(handler("\x16"), undefined);
 	assert.equal(handler("\x1b[200~/tmp/a.png\x1b[201~"), undefined);
+	assert.deepEqual(runtime.calls.pasted, []);
+});
+
+test("a key release of the paste chord is not treated as a second paste", async () => {
+	// Terminals with the Kitty keyboard protocol (iTerm2, Ghostty, kitty) report
+	// the release of Ctrl+V as its own sequence. pi drops releases before its
+	// editor, but extension input listeners see them, so a release that matches
+	// the chord attached the clipboard image twice.
+	const runtime = await started();
+	const handler = runtime.calls.terminalHandlers[0];
+	assert.equal(handler("\x1b[118;5:3u"), undefined);
+	// Let any clipboard read a wrong handler started settle before asserting.
+	await new Promise((resolve) => setTimeout(resolve, 50));
 	assert.deepEqual(runtime.calls.pasted, []);
 });
 
@@ -343,4 +363,83 @@ test("the widget rebuilds when the pending list changes", () => {
 
 test("placeholderToken numbering survives a mixed batch", () => {
 	assert.equal(placeholderToken(image(3)), "[image 3]");
+});
+
+test("an iTerm2 thumbnail keeps its whole image sequence", async () => {
+	// Cutting the line by visible width also cut the base64 payload, so the
+	// terminal got an unterminated sequence and drew a blank gap instead.
+	const header = pngBytes(1210, 471);
+	const bytes = new Uint8Array(header.length + 126_000);
+	bytes.set(header);
+	setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: false });
+	try {
+		const theme = { fg: (_color, text) => text };
+		const bar = new AttachmentBar({ images: [image(1, { bytes })], theme });
+		const imageLine = bar.render(120).find((line) => line.includes("\x1b]1337;File="));
+		assert.ok(imageLine, "an image line is rendered");
+		assert.ok(imageLine.endsWith("\x07") || imageLine.includes("\x07"), "the sequence is terminated");
+		const payload = imageLine.slice(imageLine.indexOf(":", imageLine.indexOf("File=")) + 1, imageLine.indexOf("\x07", imageLine.indexOf("File=")));
+		assert.equal(Buffer.from(payload, "base64").length, bytes.length, "the full image is in the sequence");
+	} finally {
+		resetCapabilitiesCache();
+	}
+});
+
+test("several iTerm2 thumbnails each keep their whole sequence, in order", async () => {
+	const header = pngBytes(800, 600);
+	const big = (fill) => {
+		const bytes = new Uint8Array(header.length + 50_000).fill(fill);
+		bytes.set(header);
+		return bytes;
+	};
+	setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: false });
+	try {
+		const theme = { fg: (_color, text) => text };
+		const images = [image(1, { bytes: big(1) }), image(2, { bytes: big(2) }), image(3, { bytes: big(3) })];
+		const lines = new AttachmentBar({ images, theme, maxThumbnails: 2 }).render(120);
+		const sequences = lines.filter((line) => line.includes("\x1b]1337;File="));
+		assert.equal(sequences.length, 2, "maxThumbnails limits the drawn images");
+		for (const line of sequences) {
+			const start = line.indexOf(":", line.indexOf("File=")) + 1;
+			const payload = line.slice(start, line.indexOf("\x07", start));
+			assert.equal(Buffer.from(payload, "base64").length, header.length + 50_000);
+		}
+		assert.match(lines.at(-1), /\+1 more/, "the caption counts the hidden image");
+	} finally {
+		resetCapabilitiesCache();
+	}
+});
+
+test("a sent message with images leaves a transcript entry that draws them", async () => {
+	// pi's user message renders text only, so the thumbnails are put back in the
+	// transcript as a TUI-only entry that never reaches the model.
+	const runtime = await started();
+	const data = Buffer.from(pngBytes(320, 200)).toString("base64");
+	const userMessage = { role: "user", content: [{ type: "text", text: "look" }, { type: "image", data, mimeType: "image/png" }] };
+	await runtime.emit("message_end", { type: "message_end", message: userMessage });
+	await runtime.emit("message_end", { type: "message_end", message: { role: "assistant", content: [] } });
+	await runtime.emit("message_end", { type: "message_end", message: { role: "user", content: "no images" } });
+
+	assert.equal(runtime.calls.entries.length, 1, "only the user message with images adds an entry");
+	const [entry] = runtime.calls.entries;
+	assert.equal(entry.customType, "inline-image-paste");
+	assert.deepEqual(entry.data.images, [{ data, mimeType: "image/png" }]);
+
+	const render = runtime.calls.renderers.get("inline-image-paste");
+	assert.ok(render, "a renderer is registered for the entry");
+	const theme = { fg: (_color, text) => text };
+	setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: false });
+	try {
+		const lines = render({ data: entry.data }, { expanded: false }, theme).render(80);
+		assert.ok(lines.some((line) => line.includes("\x1b]1337;File=")), "the image is drawn");
+	} finally {
+		resetCapabilitiesCache();
+	}
+	setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+	try {
+		// The sent message already carries a text note, so nothing is drawn.
+		assert.equal(render({ data: entry.data }, { expanded: false }, theme), undefined);
+	} finally {
+		resetCapabilitiesCache();
+	}
 });

@@ -2,7 +2,7 @@
 
 A [pi](https://github.com/earendil-works/pi) extension that attaches pasted images to your message as real image content, instead of dropping a temporary file path into the text.
 
-Out of the box, pasting a screenshot into pi inserts the path of a file in your temp directory. With this extension the image itself is queued: a thumbnail appears above the editor, a `[image N]` token marks its place in your text, and on send the token is swapped for the image bytes. The model receives the picture; the transcript shows a short note describing it.
+Out of the box, pasting a screenshot into pi inserts the path of a file in your temp directory. With this extension the image itself is queued: a thumbnail appears above the editor, a `[image N]` token marks its place in your text, and on send the token is swapped for the image bytes. The model receives the picture; the transcript shows a short note describing it and, in terminals with a graphics protocol, a thumbnail.
 
 ## What it does
 
@@ -27,7 +27,7 @@ The paste keybinding is whatever `app.clipboard.pasteImage` is bound to in your 
 
 ## The preview
 
-Above the editor you get a strip of thumbnails, drawn with the terminal's own graphics protocol (kitty, iTerm2, WezTerm, Ghostty) and a compact `#1 1440x900 PNG` label everywhere else, plus a caption:
+Above the editor you get thumbnails, drawn with the terminal's own graphics protocol (kitty, iTerm2, WezTerm, Ghostty), stacked one under the other, and a caption. Terminals without one get a row of compact `#1 1440x900 PNG` labels instead:
 
 ```
  #1 screenshot.png  #2 diagram.png  +1 more
@@ -35,10 +35,12 @@ Above the editor you get a strip of thumbnails, drawn with the terminal's own gr
 > compare these two [image 1] [image 2] [image 3]
 ```
 
+**iTerm2 in pi's fullscreen mode:** pi turns iTerm2's own image protocol off in fullscreen, so set `"terminal": { "images": "kitty" }` in `settings.json` (iTerm2 3.7 supports the kitty protocol, including on the alternate screen).
+
 ## Behaviour worth knowing
 
 - **The token is the manifest.** An image is queued when its `[image N]` token is in the editor, and dropped as soon as you delete that token: the thumbnail leaves with it, without waiting for the message. Clearing the editor therefore drops the queued images too; re-paste or use `/image-attach` to get them back. A submitted message that somehow has no token (RPC, print mode) still sends everything queued, so nothing is lost on a path with no editor to watch.
-- **pi does not render images in the transcript.** It only draws the text part of a user message, so each image leaves a one-line note behind. `/image-notes` turns the notes off; the images are still sent, and a message made only of images falls back to `(2 images attached)` so the turn is not blank.
+- **pi does not render images in a user message.** It only draws the text, so each image leaves a one-line note behind, and in terminals with a graphics protocol a TUI-only transcript entry (never sent to the model) draws the thumbnails after the message. The entry stores a second copy of each image in the session file. `/image-notes` turns the notes off; the images are still sent, and a message made only of images falls back to `(2 images attached)` so the turn is not blank.
 - **Queued images are cleared on send**, including while the model is streaming (`ctrl+v` mid-answer works: the image joins the steered or follow-up message).
 - **Limits** are enforced per message: 20 images and 32 MB by default. The extension asks before queueing anything over the limit.
 - **Extension commands run before the `input` event**, so typing `/model-global` never swallows your attachments.
